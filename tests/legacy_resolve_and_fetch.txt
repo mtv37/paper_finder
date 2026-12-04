@@ -1,0 +1,360 @@
+# Frozen copy of the ORIGINAL resolve_and_fetch (before the source pipeline), used as an oracle by
+# test_pipeline_equivalence.py. It is exec'd inside a namespace holding the engine's helper functions.
+def legacy_resolve_and_fetch(identifier: str, authors: str = "",
+                      pub_list_url: str = "",
+                      publisher: str = "",
+                      year=None) -> PaperResult:
+    result = PaperResult(identifier=identifier)
+    id_type = detect_id_type(identifier)
+    # Normalize title for API searches (fixes encoding corruption from xlsx/PDF)
+    if id_type == "title":
+        identifier = _normalize_title(identifier)
+    pmcid: Optional[str] = None
+    doi: Optional[str] = None
+
+    # -- Step 1: resolve title → DOI ------------------------------------------
+    openalex_work: Optional[dict] = None
+
+    if id_type == "doi":
+        doi_match = DOI_RE.search(identifier)
+        doi = doi_match.group(0) if doi_match else identifier
+        result.resolved_id = doi
+        result.doi = doi
+
+    elif id_type == "title":
+        # 1a. Crossref
+        cr = title_to_doi(identifier, authors, year)
+        if cr:
+            doi, matched_title = cr
+            result.doi = doi
+            result.resolved_id = doi
+            result.title = matched_title
+
+        # 1b. OpenAlex (also gives us an OA URL for later)
+        if not doi:
+            openalex_work = openalex_lookup(identifier, authors, year)
+            if openalex_work:
+                raw_doi = openalex_work.get("doi", "") or ""
+                doi = DOI_RE.search(raw_doi).group(0) if DOI_RE.search(raw_doi) else None
+                if doi:
+                    result.doi = doi
+                    result.resolved_id = doi
+                if not result.title:
+                    result.title = openalex_work.get("title", "")
+
+    # -- Step 2: get a PMCID --------------------------------------------------
+    if id_type == "pmcid":
+        pmcid = identifier.strip().upper()
+        result.resolved_id = pmcid
+
+    elif id_type == "pmid":
+        result.resolved_id = identifier.strip()
+        pmcid = pmid_to_pmcid(identifier.strip())
+
+    elif doi:
+        pmcid = doi_to_pmcid(doi)
+        if not pmcid:
+            pmid = search_pubmed(f"{doi}[doi]")
+            if pmid:
+                if not result.resolved_id:
+                    result.resolved_id = f"PMID:{pmid}"
+                pmcid = pmid_to_pmcid(pmid)
+
+    if not pmcid and id_type == "title":
+        # PubMed title search — exact match first, then fuzzy fallback
+        pmid = search_pubmed_verified(identifier, year, authors)
+        if pmid:
+            if not result.resolved_id:
+                result.resolved_id = f"PMID:{pmid}"
+            pmcid = pmid_to_pmcid(pmid)
+
+    # -- Step 3: PMC full text (best quality — structured XML) ----------------
+    if pmcid:
+        xml_text = fetch_pmc_full_text(pmcid)  # rate-limited via _ncbi_throttle()
+        if xml_text and len(xml_text) > 500:
+            sections = extract_funding_sections_from_pmc_xml(xml_text)
+            if sections:
+                result.text_source = f"PMC ({pmcid})"
+                result.funding_sections_found = list(sections.keys())
+                result.funding_text = "\n\n".join(
+                    f"[{k}]\n{v}" for k, v in sections.items()
+                )
+                return result
+            # XML fetched but no funding sections found in it — eFetch sometimes
+            # returns metadata-only XML even when full text is on the PMC website.
+            # Fall through to the PMC HTML page as a backup.
+            pmcid_num = re.sub(r"[^\d]", "", pmcid)
+            pmc_html_url = f"https://pmc.ncbi.nlm.nih.gov/articles/PMC{pmcid_num}/"
+            html = try_fetch_html(pmc_html_url)
+            if html:
+                sections = extract_funding_sections_from_html(html)
+                if sections:
+                    result.text_source = f"PMC HTML ({pmcid})"
+                    result.funding_sections_found = list(sections.keys())
+                    result.funding_text = "\n\n".join(
+                        f"[{k}]\n{v}" for k, v in sections.items()
+                    )
+                    return result
+
+    # -- Step 4: PubMed grant metadata ----------------------------------------
+    # Even without full text, PubMed stores structured grant/agency metadata.
+    # This is a PARTIAL source — it only has grant IDs, not prose acknowledgments.
+    # Save as fallback and continue searching for full text.
+    _fallback_source: Optional[str] = None
+    _fallback_sections: Optional[list] = None
+    _fallback_text: Optional[str] = None
+
+    if not result.text_source:
+        pmid_for_grants = None
+        if id_type == "pmid":
+            pmid_for_grants = identifier.strip()
+        elif result.resolved_id.startswith("PMID:"):
+            pmid_for_grants = result.resolved_id[5:]
+        elif doi:
+            pmid_for_grants = search_pubmed(f"{doi}[doi]")
+        if pmid_for_grants:
+            grant_text = fetch_pubmed_grant_metadata(pmid_for_grants)
+            if grant_text:
+                # Save as fallback — keep searching for full text
+                _fallback_source = f"PubMed grant metadata (PMID:{pmid_for_grants})"
+                _fallback_sections = ["PubMed Grants"]
+                _fallback_text = grant_text
+
+    # -- Step 4b: PubMed LinkOut URLs -----------------------------------------
+    # NCBI elink exposes publisher-provided full-text links (e.g. Annual Reviews,
+    # APS, Wiley) that may be freely accessible even when PMC has no entry.
+    if not result.text_source:
+        pmid_for_linkout = None
+        if id_type == "pmid":
+            pmid_for_linkout = identifier.strip()
+        elif result.resolved_id.startswith("PMID:"):
+            pmid_for_linkout = result.resolved_id[5:]
+        if pmid_for_linkout:
+            for lo_url in fetch_pubmed_linkout_urls(pmid_for_linkout):
+                sections = _fetch_and_extract(lo_url)
+                if sections:
+                    result.text_source = f"PubMed LinkOut ({lo_url[:60]})"
+                    result.funding_sections_found = list(sections.keys())
+                    result.funding_text = "\n\n".join(
+                        f"[{k}]\n{v}" for k, v in sections.items()
+                    )
+                    return result
+
+    # -- Step 5: OpenAlex OA URL ----------------------------------------------
+    if not result.text_source:
+        if openalex_work is None and (doi or id_type == "title"):
+            openalex_work = openalex_lookup(identifier, authors, year) if id_type == "title" else None
+        if openalex_work:
+            oa_url = openalex_oa_url(openalex_work)
+            if oa_url:
+                sections = _fetch_and_extract(oa_url)
+                if sections is not None:
+                    result.text_source = f"OpenAlex ({oa_url[:60]})"
+                    result.funding_sections_found = list(sections.keys())
+                    result.funding_text = "\n\n".join(
+                        f"[{k}]\n{v}" for k, v in sections.items()
+                    )
+                    return result
+
+    # -- Step 6: Unpaywall OA URL ---------------------------------------------
+    if not result.text_source and doi:
+        oa_url = unpaywall_oa_url(doi)
+        if oa_url:
+            sections = _fetch_and_extract(oa_url)
+            if sections is not None:
+                result.text_source = f"Unpaywall ({oa_url[:60]})"
+                result.funding_sections_found = list(sections.keys())
+                result.funding_text = "\n\n".join(
+                    f"[{k}]\n{v}" for k, v in sections.items()
+                )
+                return result
+
+    # -- Step 6b: Institutional repositories (DSpace) -------------------------
+    # MIT DSpace (DSpace 7) indexes many MIT-affiliated papers.
+    # Use the discovery search API, querying by DOI or title.
+    if not result.text_source:
+        dspace_query = doi or (identifier if id_type == "title" else "")
+        if dspace_query:
+            dspace_url = None
+            try:
+                # DSpace 7: /server/api/discover/search/objects
+                r = _http_get(
+                    "https://dspace.mit.edu/server/api/discover/search/objects",
+                    params={"query": dspace_query[:200], "scope": "", "size": 3},
+                    headers=HEADERS, timeout=15,
+                )
+                if r.status_code == 200:
+                    data = r.json()
+                    items = (data.get("_embedded", {})
+                                 .get("searchResult", {})
+                                 .get("_embedded", {})
+                                 .get("objects", []))
+                    input_tokens = set(re.sub(r"[^\w\s]", "",
+                                              dspace_query).lower().split())
+                    for obj in items:
+                        iobj = obj.get("_embedded", {}).get("indexableObject", {})
+                        handle = iobj.get("handle", "")
+                        if not handle:
+                            continue
+                        # Verify title match when searching by title
+                        if id_type == "title" and not doi:
+                            candidate_title = iobj.get("name", "") or ""
+                            cand_tokens = set(re.sub(r"[^\w\s]", "",
+                                                     candidate_title).lower().split())
+                            if input_tokens and len(input_tokens & cand_tokens) / len(input_tokens) < 0.5:
+                                continue
+                        dspace_url = f"https://dspace.mit.edu/handle/{handle}"
+                        break
+            except Exception:
+                pass
+            if dspace_url:
+                sections = _fetch_and_extract(dspace_url)
+                if sections:
+                    result.text_source = f"MIT DSpace ({dspace_url[:60]})"
+                    result.funding_sections_found = list(sections.keys())
+                    result.funding_text = "\n\n".join(
+                        f"[{k}]\n{v}" for k, v in sections.items()
+                    )
+                    return result
+
+    # -- Step 6c: DOI direct fetch --------------------------------------------
+    # For open-access publishers (Frontiers, MDPI, PLoS, PNAS, etc.) whose
+    # landing page IS the full-text HTML, try doi.org/{doi} directly.
+    if not result.text_source and doi:
+        doi_url = f"https://doi.org/{doi}"
+        sections = _fetch_and_extract(doi_url)
+        if sections:
+            result.text_source = f"DOI page ({doi_url[:60]})"
+            result.funding_sections_found = list(sections.keys())
+            result.funding_text = "\n\n".join(
+                f"[{k}]\n{v}" for k, v in sections.items()
+            )
+            return result
+
+    # -- Step 6d: Publisher-specific URLs ------------------------------------
+    # For known publishers, try targeted full-text or article HTML pages that
+    # are more likely to include acknowledgments than a generic DOI redirect.
+    if not result.text_source and doi and publisher:
+        for pub_url in _publisher_specific_urls(doi, publisher):
+            sections = _fetch_and_extract(pub_url)
+            if sections:
+                result.text_source = f"Publisher page ({pub_url[:60]})"
+                result.funding_sections_found = list(sections.keys())
+                result.funding_text = "\n\n".join(
+                    f"[{k}]\n{v}" for k, v in sections.items()
+                )
+                return result
+
+    # -- Step 7: Europe PMC ---------------------------------------------------
+    # Broader than PubMed/PMC; covers Elsevier, Springer, Wiley journals and
+    # has its own full-text XML for many PMC-deposited articles.
+    if not result.text_source:
+        _epmc_title = identifier if id_type == "title" else result.title or ""
+        sections, epmc_partial = europepmc_sections(doi=doi or "", title=_epmc_title, year=year, authors=authors)
+        if sections and not epmc_partial:
+            result.text_source = f"Europe PMC"
+            result.funding_sections_found = list(sections.keys())
+            result.funding_text = "\n\n".join(
+                f"[{k}]\n{v}" for k, v in sections.items()
+            )
+            return result
+        if sections and epmc_partial and not _fallback_source:
+            # Grant IDs only — keep searching for the acknowledgments text
+            _fallback_source = "Europe PMC grants (partial)"
+            _fallback_sections = list(sections.keys())
+            _fallback_text = "\n\n".join(f"[{k}]\n{v}" for k, v in sections.items())
+
+    # -- Step 8: Semantic Scholar open-access PDF -----------------------------
+    # Returns direct PDF URLs not always in Unpaywall; strong on IEEE/CS papers.
+    if not result.text_source:
+        _ss_title = identifier if id_type == "title" else result.title or ""
+        ss_work = semantic_scholar_lookup(doi=doi or "", title=_ss_title, year=year, authors=authors)
+        if ss_work:
+            ss_url = semantic_scholar_oa_url(ss_work)
+            if ss_url:
+                sections = _fetch_and_extract(ss_url)
+                if sections:
+                    result.text_source = f"Semantic Scholar ({ss_url[:60]})"
+                    result.funding_sections_found = list(sections.keys())
+                    result.funding_text = "\n\n".join(
+                        f"[{k}]\n{v}" for k, v in sections.items()
+                    )
+                    return result
+
+    # -- Step 9: PubMed abstract HTML (Grant Support section) ----------------
+    # Also partial — only the structured grant fields, not prose acknowledgments.
+    # Save as fallback if nothing better has been found yet.
+    if not result.text_source:
+        pmid_for_abstract = None
+        if id_type == "pmid":
+            pmid_for_abstract = identifier.strip()
+        elif result.resolved_id.startswith("PMID:"):
+            pmid_for_abstract = result.resolved_id[5:]
+        elif doi:
+            pmid_for_abstract = search_pubmed(f"{doi}[doi]")
+        if pmid_for_abstract:
+            grant_text = pubmed_abstract_html_grants(pmid_for_abstract)
+            if grant_text and not _fallback_source:
+                # Only save if we don't already have a PubMed grant fallback
+                _fallback_source = f"PubMed abstract (PMID:{pmid_for_abstract})"
+                _fallback_sections = ["PubMed Grant Support"]
+                _fallback_text = grant_text
+
+    # -- Step 10: Web search for publisher / open-access page ----------------
+    if not result.text_source and id_type == "title":
+        web_url = _web_search_paper_url(identifier)
+        if web_url:
+            sections = _fetch_and_extract(web_url)
+            if sections:
+                result.text_source = f"Web ({web_url[:60]})"
+                result.funding_sections_found = list(sections.keys())
+                result.funding_text = "\n\n".join(
+                    f"[{k}]\n{v}" for k, v in sections.items()
+                )
+                return result
+
+    # -- Step 11: Investigator website PDF -----------------------------------
+    if not result.text_source and id_type == "title":
+        pdf_url = find_investigator_pdf(identifier, authors,
+                                        known_pub_list_url=pub_list_url)
+        if pdf_url:
+            pdf_bytes = fetch_pdf_bytes(pdf_url)
+            if pdf_bytes:
+                sections = extract_funding_sections_from_pdf(pdf_bytes)
+                if sections:
+                    result.text_source = f"Investigator site ({pdf_url[:60]})"
+                    result.funding_sections_found = list(sections.keys())
+                    result.funding_text = "\n\n".join(
+                        f"[{k}]\n{v}" for k, v in sections.items()
+                    )
+                    return result
+
+    # -- Step 12: Preprint servers (last resort — acknowledgments may be less
+    # complete than the published version) -----------------------------------
+    # bioRxiv, medRxiv, arXiv, psyArXiv, chemRxiv, OSF Preprints, ACL Anthology
+    if not result.text_source and (doi or id_type == "title"):
+        _preprint_title = identifier if id_type == "title" else result.title or ""
+        preprint_url = find_preprint_url(doi or identifier, id_type,
+                                         title=_preprint_title)
+        if preprint_url:
+            sections = _fetch_and_extract(preprint_url)
+            if sections is not None:
+                server = _preprint_server_name(preprint_url)
+                result.text_source = f"{server} ({preprint_url[:60]})"
+                result.funding_sections_found = list(sections.keys())
+                result.funding_text = "\n\n".join(
+                    f"[{k}]\n{v}" for k, v in sections.items()
+                )
+                return result
+
+    # -- Commit partial fallback (PubMed grant metadata / abstract HTML) ------
+    # Only used if no full-text source was found above.
+    if not result.text_source and _fallback_source:
+        result.text_source = _fallback_source
+        result.funding_sections_found = _fallback_sections or []
+        result.funding_text = _fallback_text or ""
+        return result
+
+    if not result.text_source:
+        result.text_source = "not found"
+    return result
