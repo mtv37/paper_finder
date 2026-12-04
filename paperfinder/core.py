@@ -1,0 +1,234 @@
+"""find_paper / find_papers: the public entry points."""
+from __future__ import annotations
+
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Iterable, Optional
+
+from . import _engine as E
+from . import pipeline as P
+from .models import Extent, PaperRef, PaperResult, Version, Want
+
+
+@dataclass
+class Config:
+    email: str = ""                  # contact email (Crossref/OpenAlex/Unpaywall polite pool); or PAPERFINDER_EMAIL
+    workers: int = 3
+    paper_timeout: float = 150.0     # seconds per paper; 0 = no limit
+    cache_dir: Optional[str] = None  # store directory (texts/, raw/, pdfs/); None = keep nothing on disk
+    save_text: bool = True           # write full text to texts/<key>.txt (needs cache_dir)
+    save_raw: bool = False           # write the raw XML/HTML/PDF source to raw/<key>.<ext>
+    save_pdf: bool = False           # write the PDF to pdfs/<key>.pdf when the source was a PDF
+    network: str = ""                # free-text label of where this ran (e.g. "MIT", "BU")
+
+
+_config_lock = threading.Lock()
+_configured: Optional[tuple] = None
+
+
+def configure(config: Config) -> None:
+    """Push the settings into the engine (its settings are process-wide)."""
+    global _configured
+    email = config.email or os.environ.get("PAPERFINDER_EMAIL", "")
+    sig = (email, config.paper_timeout)
+    with _config_lock:
+        if sig == _configured:
+            return
+        E.CONTACT_EMAIL = email
+        E.HEADERS["User-Agent"] = (f"paperfinder/1.0 (mailto:{email}; research tool)" if email
+                                   else "paperfinder/1.0 (research tool)")
+        E.PAPER_TIMEOUT = config.paper_timeout
+        _configured = sig
+
+
+def _identifiers(ref: PaperRef) -> list[str]:
+    ids = []
+    if ref.doi:
+        ids.append(ref.doi)
+    if ref.pmcid:
+        ids.append(ref.pmcid)
+    if ref.pmid:
+        ids.append(ref.pmid)
+    if ref.title:
+        ids.append(ref.title)
+    return ids
+
+
+def _rank(cand: Optional[P.Candidate]) -> int:
+    return 10_000 if cand is None else E._source_rank(cand.text_source)
+
+
+def find_paper(ref: PaperRef | dict, want: str | Want = Want.ACKNOWLEDGMENTS,
+               config: Optional[Config] = None) -> PaperResult:
+    """Find one paper's text. Never raises for lookup failures: returns extent='not_found'.
+
+    Each identifier the reference carries (DOI, PMCID, PMID, title) is tried in that order through the
+    source pipeline until one satisfies `want`; the best candidate over all of them is reported."""
+    config = config or Config()
+    configure(config)
+    ref = ref if isinstance(ref, PaperRef) else PaperRef.from_dict(ref)
+    want = Want(want)
+    out = PaperResult(key=ref.key, ref={k: v for k, v in ref.__dict__.items() if k != "extra"} | dict(ref.extra),
+                      network=config.network, retrieved_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    ids = _identifiers(ref)
+    if not ids:
+        out.failure_reason = "no_match"
+        out.match_notes = "no title or identifier given"
+        return out
+
+    E._tls.deadline = time.monotonic() + config.paper_timeout if config.paper_timeout > 0 else None
+    best: Optional[tuple] = None          # (ctx, candidate)
+    last_ctx: Optional[P.Ctx] = None
+    attempts: list[dict] = []
+    hosts: set = set()
+    timed_out = False
+    try:
+        for ident in ids:
+            try:
+                ctx = P.run_pipeline(ident, ref.authors_str, ref.pub_list_url, ref.publisher or ref.journal,
+                                     ref.year, want)
+            except Exception as exc:       # the pipeline itself failed: record it, try the next identifier
+                out.match_notes = f"error: {type(exc).__name__}: {exc}"[:200]
+                attempts.append({"source": "pipeline", "outcome": "error", "url": "", "ms": 0,
+                                 "detail": out.match_notes, "via": E.detect_id_type(ident)})
+                continue
+            last_ctx = ctx
+            attempts += [dict(a.to_dict(), via=ctx.id_type) for a in ctx.attempts]
+            hosts.update(ctx.hosts)
+            timed_out = timed_out or ctx.timed_out
+            cand = P.best_candidate(ctx)
+            if cand is not None and (best is None or _rank(cand) < _rank(best[1])):
+                best = (ctx, cand)
+            elif best is None and (last_ctx.doi or last_ctx.resolved_id):
+                best = (ctx, None)         # identified but no text: still report what was resolved
+            if ctx.satisfied:
+                break
+        pdf = None
+        if config.save_pdf and config.cache_dir:
+            have_pdf = best and best[1] and (best[1].payload or {}).get("kind") == "pdf"
+            if not have_pdf:
+                src_ctx = best[0] if best else last_ctx
+                title = ref.title or (src_ctx.title if src_ctx else "")
+                if src_ctx is not None and title:
+                    E._tls.capture = {}
+                    try:
+                        pdf, att = P.fetch_oa_pdf(src_ctx, title)
+                    finally:
+                        E._tls.capture = None
+                    attempts.append(dict(att.to_dict(), via="oa_pdf"))
+    finally:
+        E._tls.deadline = None
+
+    out.attempts = attempts
+    out.hosts_tried = sorted(hosts)
+    if best is None:
+        out.failure_reason = "timeout" if timed_out else "no_match"
+        out.pdf_status = "not_requested" if not config.save_pdf else "not_available"
+        if pdf:
+            _save_files(out, {}, pdf, config)
+        return out
+    ctx, cand = best
+    out.resolved_id, out.doi, out.matched_title = ctx.resolved_id, ctx.doi or "", ctx.title
+    out.pmid = ctx.resolved_id[5:] if ctx.resolved_id.startswith("PMID:") else (ref.pmid or "")
+    out.pmcid = ctx.pmcid or ref.pmcid or ""
+    good = (cand.payload or {}) if cand else {}
+    if cand is None:
+        out.text_source = "not found"
+        out.extent, out.extent_basis, out.version, out.text_chars = Extent.NOT_FOUND.value, "", Version.UNKNOWN.value, 0
+    else:
+        out.text_source = cand.text_source
+        out.sections = dict(cand.sections)
+        out.extent, out.extent_basis, out.version = cand.extent, cand.extent_basis, cand.version
+        out.text_chars = cand.text_chars
+    if ctx.id_type != "title":
+        out.verification = "by_identifier"
+    else:
+        have_y, have_a = bool(ref.year), bool(ref.authors)
+        out.verification = ("title_year_author" if have_y and have_a else "title_year" if have_y else
+                            "title_author" if have_a else "title_only")
+        if ctx.verified_by:
+            out.match_notes = (out.match_notes + "; " if out.match_notes else "") + f"title matched via {ctx.verified_by}"
+    out.format = ({"xml": "xml", "html": "html", "pdf": "pdf"}.get(good.get("kind", ""), "") if good
+                  else ("metadata" if out.extent in (Extent.METADATA_ONLY.value, Extent.ABSTRACT_ONLY.value) else ""))
+    out.url = good.get("url", "")
+    out.can_prove_absence = out.extent in (Extent.FULL_TEXT.value, Extent.ARTICLE_PAGE.value) and bool(out.sections or good)
+    if out.extent == Extent.NOT_FOUND.value:
+        out.failure_reason = ("timeout" if timed_out else
+                              "matched_no_text" if (out.doi or out.resolved_id) else "no_match")
+    _save_files(out, good, pdf, config)
+    return out
+
+
+def _sections_from_text(funding_text: str) -> dict:
+    """Engine format is '[Heading]\\nbody\\n\\n[Heading2]\\nbody' -> {heading: body}."""
+    sections: dict = {}
+    if not funding_text:
+        return sections
+    import re
+    for m in re.finditer(r"^\[(.+?)\]\n(.*?)(?=\n\n\[|\Z)", funding_text, flags=re.S | re.M):
+        sections[m.group(1)] = m.group(2).strip()
+    return sections or {"text": funding_text}
+
+
+def _save_files(out: PaperResult, good: dict, oa_pdf: Optional[dict], config: Config) -> None:
+    out.pdf_status = "not_requested"
+    if not config.cache_dir:
+        return
+    root = Path(config.cache_dir)
+    key = out.key
+    if good and config.save_text and out.extent in (Extent.FULL_TEXT.value, Extent.ARTICLE_PAGE.value):
+        text = E.payload_to_text(good["kind"], good["payload"])
+        if text:
+            p = root / "texts" / f"{key}.txt"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+            out.text_path = str(p)
+    if good and config.save_raw and good["kind"] in ("xml", "html"):
+        p = root / "raw" / f"{key}.{good['kind']}"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = good["payload"]
+        p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+        out.raw_path = str(p)
+    if config.save_pdf:
+        src = good if good and good.get("kind") == "pdf" else oa_pdf
+        if src:
+            data = src["payload"]
+            if isinstance(data, bytes) and data[:5] == b"%PDF-":
+                p = root / "pdfs" / f"{key}.pdf"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+                out.pdf_path, out.pdf_status = str(p), "saved"
+                if not out.url:
+                    out.url = src.get("url", "")
+            else:
+                out.pdf_status = "not_pdf"
+        else:
+            out.pdf_status = "not_available"
+
+
+def find_papers(refs: Iterable[PaperRef | dict], want: str | Want = Want.ACKNOWLEDGMENTS,
+                config: Optional[Config] = None, skip_keys: Optional[set] = None,
+                on_result: Optional[Callable[[PaperResult], None]] = None) -> list[PaperResult]:
+    """Find many papers concurrently. `on_result` is called (in the caller's thread) as each finishes,
+    which is where a store writes a record: that makes long runs resumable. `skip_keys` skips done papers."""
+    config = config or Config()
+    refs = [r if isinstance(r, PaperRef) else PaperRef.from_dict(r) for r in refs]
+    seen, todo = set(skip_keys or ()), []
+    for r in refs:                       # duplicates (same key) are searched once
+        if r.key not in seen:
+            seen.add(r.key)
+            todo.append(r)
+    results: list[PaperResult] = []
+    with ThreadPoolExecutor(max_workers=max(1, config.workers)) as ex:
+        futs = {ex.submit(find_paper, r, want, config): r for r in todo}
+        for fut in as_completed(futs):
+            res = fut.result()
+            results.append(res)
+            if on_result:
+                on_result(res)
+    return results

@@ -1,2 +1,61 @@
-# paper_finder
-paper crawler
+# paperfinder
+
+Find the text of scientific papers from title / authors / year / journal / identifiers, and report what was found
+(extent, version, source, match confidence). Design: `paperfinder_spec.md`.
+
+## Library
+```python
+from paperfinder import find_paper, find_papers, PaperRef, Config, search_result, SIMONS_CHECKS
+
+cfg = Config(email="you@example.edu",          # or set PAPERFINDER_EMAIL; never hard-code it in code you share
+             cache_dir="store", save_raw=True, save_pdf=True, network="MIT")
+r = find_paper(PaperRef(title="...", authors=["Doe, Jane"], year=2020), want="full_text", config=cfg)
+r.extent        # full_text | article_page | abstract_only | metadata_only | not_found
+r.version       # published | preprint
+r.text_source, r.doi, r.pmcid, r.verification, r.failure_reason, r.pdf_path
+search_result(r, SIMONS_CHECKS)   # {"cites_SCSB": {"hit": 1 | 0 | None, "quote": ...}, ...}  (None = cannot tell)
+```
+`want`: `"acknowledgments"` (stop at the first funding/acknowledgment section), `"full_text"` (keep going past short
+landing pages and partial sources until a source gives the whole paper; shorter hits are kept as fallbacks),
+`"identify"` (resolve DOI / PMID / PMCID only).
+
+`r.attempts` is the per-source log of what was tried, in order: `{source, outcome, url, ms, detail, via}` with outcome
+`hit | partial | kept | no_text | no_candidate | skipped | error | timeout` (`via` = which identifier was being used).
+With `save_pdf=True` and a `cache_dir`, when the text came from XML/HTML the library also asks Unpaywall, OpenAlex and
+Semantic Scholar for an open-access PDF, checks it is really a PDF of this paper (header + title words), and logs the
+try as the `OA PDF` attempt.
+
+## Command line
+```
+python -m paperfinder find papers.xlsx -o results.jsonl --want full_text --email you@example.edu --network MIT
+python -m paperfinder find papers.csv  -o results.xlsx --simons --retry-not-found
+python -m paperfinder merge run_MIT_store run_BU_store      # keep the better record per paper
+```
+Input: .xlsx / .csv / .tsv / .jsonl / .bib / .ris / .txt (one DOI, PMID, PMCID or title per line). Column names are matched
+case-insensitively (ARTICLE_TITLE, JOURNAL_NAME, ... are recognised). Runs are resumable: results are appended to
+`<output>_store/results.jsonl` as they finish.
+
+## Layout
+| file | role |
+|---|---|
+| `models.py`, `core.py` | `PaperRef` / `PaperResult`; `find_paper` / `find_papers`, `Config`, file saving |
+| `pipeline.py` | the sources as small functions (PMC XML/HTML, PubMed grants, LinkOut, OpenAlex, Unpaywall, DSpace, DOI page, publisher pages, Europe PMC, Semantic Scholar, PubMed abstract, web search, investigator site, preprints), the attempt log, `want` handling, OA-PDF fetch |
+| `_engine.py` | HTTP + settings, matching/verification, extractors and the lookup functions the sources call |
+| `funding_cli.py` | the funding-keyword application: CLI, xlsx/csv writers, merge / reclassify / audit tools |
+| `io.py`, `store.py`, `keywords.py` | readers/writers (csv, xlsx, jsonl, BibTeX, RIS), JSONL store, keyword checks |
+
+## The funding project
+`funding_keyword_search.py` launches `paperfinder/funding_cli.py`, which finds papers through the same source pipeline
+(`tests/test_pipeline_equivalence.py` replays ~200 scripted scenarios through the original function and the new one and
+requires identical results and call order). The email is no longer hard-coded: use `--email` or `PAPERFINDER_EMAIL`.
+
+## Tests (all offline)
+`python tests/test_paperfinder.py` (library), `python tests/test_pipeline_equivalence.py` (new pipeline == original),
+`python tests/test_sources.py` (each source's parsing against canned responses).
+
+## Known limits
+* Settings (email, timeout) are process-wide; run one `Config` per process.
+* The lookup functions are still in one module (`_engine.py`) because the pipeline and the tests replace them by name;
+  moving each into its own file is a mechanical follow-up.
+* A source that raises is logged as `error` and the search moves on (the original script aborted that paper's search).
+* A near-exact title (>=90% word overlap) with a matching year is accepted even if the first author differs.
