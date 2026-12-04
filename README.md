@@ -3,6 +3,8 @@
 Find the text of scientific papers from title / authors / year / journal / identifiers, and report what was found
 (extent, version, source, match confidence). Design: `paperfinder_spec.md`.
 
+Mai-Anh Vu, November 2026, with Claude Sonnet 5.5
+
 ## Library
 ```python
 from paperfinder import find_paper, find_papers, PaperRef, Config, search_result, SIMONS_CHECKS
