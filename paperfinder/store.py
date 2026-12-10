@@ -14,8 +14,8 @@ _EXTENT_ORDER = {Extent.FULL_TEXT.value: 0, Extent.ARTICLE_PAGE.value: 1, Extent
 
 
 def quality(r: PaperResult) -> tuple:
-    """Smaller is better: more text > higher-priority source > (ties broken by the newer record)."""
-    return (_EXTENT_ORDER.get(r.extent, 5), E._source_rank(r.text_source))
+    """Smaller is better: more text > higher-priority source > a saved PDF > (ties broken by the newer record)."""
+    return (_EXTENT_ORDER.get(r.extent, 5), E._source_rank(r.text_source), 0 if r.pdf_status == "saved" else 1)
 
 
 def better(new: PaperResult, old: PaperResult) -> bool:
@@ -57,12 +57,14 @@ class Store:
                     best[r.key] = r
         return best
 
-    def done_keys(self, retry_not_found: bool = False, retry_extents: Iterable[str] = ()) -> set[str]:
-        """Keys to skip on a resumed run."""
+    def done_keys(self, retry_not_found: bool = False, retry_extents: Iterable[str] = (),
+                  retry_missing_pdf: bool = False) -> set[str]:
+        """Keys to skip on a resumed run. retry_missing_pdf re-runs every paper that has no saved PDF."""
         retry = set(retry_extents)
         if retry_not_found:
             retry.add(Extent.NOT_FOUND.value)
-        return {k for k, r in self.load().items() if r.extent not in retry}
+        return {k for k, r in self.load().items()
+                if r.extent not in retry and not (retry_missing_pdf and r.pdf_status != "saved")}
 
     def merge_from(self, other: "Store | str | Path") -> int:
         """Fold another run's records in, keeping the better one per key. Returns how many were replaced/added."""

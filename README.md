@@ -23,14 +23,24 @@ landing pages and partial sources until a source gives the whole paper; shorter 
 
 `r.attempts` is the per-source log of what was tried, in order: `{source, outcome, url, ms, detail, via}` with outcome
 `hit | partial | kept | no_text | no_candidate | skipped | error | timeout` (`via` = which identifier was being used).
-With `save_pdf=True` and a `cache_dir`, when the text came from XML/HTML the library also asks Unpaywall, OpenAlex and
-Semantic Scholar for an open-access PDF, checks it is really a PDF of this paper (header + title words), and logs the
-try as the `OA PDF` attempt.
+With `save_pdf=True` and a `cache_dir`, when the text came from XML/HTML the library also asks Europe PMC (for papers with
+a PMCID; PMC's own PDF links sit behind a browser check), Unpaywall, OpenAlex and Semantic Scholar for an open-access PDF, checks it is really a PDF of this paper (header + title words), and logs the
+try as the `OA PDF` attempt. With `publisher_pdf=True` (`--publisher-pdf`) and no open-access PDF, it then downloads the
+publisher's PDF using whatever access the network has (an institutional subscription, or the EZproxy if one is set): the
+PDF link on the DOI landing page (`citation_pdf_url`, following Elsevier's redirect page), then the publisher's standard PDF
+address for the DOI prefix. That try is logged as `Publisher PDF`. `pdf_source` records where the saved PDF came from:
+`open_access`, `publisher`, or `text_source` (the source that gave the text was itself a PDF). PDF downloads get their own
+time budget (`pdf_budget`, 90 s). Some publishers refuse scripted downloads even with access; those show as `Publisher PDF`
+`no_text`. When the search found less than the full text but a PDF was downloaded, the PDF's text becomes the paper's
+text (`text_source` `OA PDF` / `Publisher PDF`, `format` pdf).
 
 ## Command line
 ```
 python -m paperfinder find papers.xlsx -o results.jsonl --want full_text --email you@example.edu --network MIT
 python -m paperfinder find papers.csv  -o results.xlsx --simons --retry-not-found
+python -m paperfinder find refs.bib -o results.xlsx --want full_text --save-pdf --publisher-pdf --file-names author_journal_year
+python -m paperfinder find refs.bib -o results.xlsx --want full_text --save-pdf --publisher-pdf --file-names author_journal_year --retry-missing-pdf
+                                                     # second pass: re-run only the papers that have no saved PDF yet
 python -m paperfinder merge run_MIT_store run_BU_store      # keep the better record per paper
 ```
 Input: .xlsx / .csv / .tsv / .jsonl / .bib / .ris / .txt (one DOI, PMID, PMCID or title per line). Column names are matched
@@ -44,8 +54,8 @@ case-insensitively (ARTICLE_TITLE, JOURNAL_NAME, ... are recognised). Runs are r
 ## Open-access report
 After a run, `python oa_report.py <output>_store/results.jsonl --email you@example.edu` asks Unpaywall whether each
 paper is open access and writes `oa_report.csv` (open access / not open access / unknown, OA type and host, PDF saved or
-not) next to the store, then prints the counts. A paper also counts as open access when it is in PubMed Central or an
-open-access PDF was downloaded. Papers without a DOI are `unknown` unless one of those applies.
+not and its `pdf_source`) next to the store, then prints the counts. A paper also counts as open access when it is in PubMed Central or an
+open-access PDF was downloaded; a PDF from the publisher (`--publisher-pdf`) never counts. Papers without a DOI are `unknown` unless one of those applies.
 
 ## Layout
 | file | role |

@@ -241,7 +241,7 @@ def read_refs(path: str | Path, columns: Optional[dict] = None, sheet: Optional[
 
 FLAT_COLUMNS = ["key", "resolved_id", "doi", "pmid", "pmcid", "matched_title", "extent", "extent_basis", "version",
                 "format", "text_source", "url", "verification", "failure_reason", "can_prove_absence", "text_chars",
-                "text_path", "raw_path", "pdf_path", "pdf_status", "network", "retrieved_at", "hosts_tried"]
+                "text_path", "raw_path", "pdf_path", "pdf_status", "pdf_source", "network", "retrieved_at", "hosts_tried"]
 
 
 def flatten(result: PaperResult, checks: Optional[dict] = None) -> dict:

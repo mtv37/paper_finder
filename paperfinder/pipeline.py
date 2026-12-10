@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Callable, Optional
 
 import requests
+from bs4 import BeautifulSoup
 
 from . import _engine as E
 from .models import Extent, Version, Want
@@ -534,6 +535,8 @@ def fetch_oa_pdf(ctx: Ctx, title: str) -> tuple[Optional[dict], Attempt]:
         if u and u not in urls:
             urls.append(u)
     try:
+        if ctx.pmcid:          # PMC's own PDF links sit behind a browser check; Europe PMC serves the same PDF directly
+            add(f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={ctx.pmcid}&blobtype=pdf")
         if ctx.doi:
             add(E.unpaywall_oa_url(ctx.doi))
         work = ctx.openalex_work
@@ -560,7 +563,105 @@ def fetch_oa_pdf(ctx: Ctx, title: str) -> tuple[Optional[dict], Attempt]:
         outcome, detail = "timeout", str(exc)[:120]
     except Exception as exc:
         outcome, detail = "error", f"{type(exc).__name__}: {exc}"[:160]
-    return None, Attempt("OA PDF", outcome, "", int((time.monotonic() - t0) * 1000), detail)
+    return None, Attempt("OA PDF", outcome, urls[0] if urls else "", int((time.monotonic() - t0) * 1000), detail)
+
+
+# --------------------------------------------------------------------------------------
+# Publisher PDF (for save_pdf + publisher_pdf when no open-access PDF was found): uses whatever
+# access the network gives (e.g. an institutional subscription). Logged as "Publisher PDF", never as open access.
+# --------------------------------------------------------------------------------------
+
+# Publisher PDF addresses that can be built from the DOI alone (DOI prefix -> URL template).
+_PUBLISHER_PDF_PATTERNS = {
+    "10.1038/": "https://www.nature.com/articles/{suffix}.pdf",
+    "10.1007/": "https://link.springer.com/content/pdf/{doi}.pdf",
+    "10.1177/": "https://journals.sagepub.com/doi/pdf/{doi}",
+    "10.1080/": "https://www.tandfonline.com/doi/pdf/{doi}",
+    "10.1111/": "https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}",
+    "10.1002/": "https://onlinelibrary.wiley.com/doi/pdfdirect/{doi}",
+    "10.1073/": "https://www.pnas.org/doi/pdf/{doi}",
+    "10.1126/": "https://www.science.org/doi/pdf/{doi}",
+    "10.1146/": "https://www.annualreviews.org/doi/pdf/{doi}",
+    "10.1098/": "https://royalsocietypublishing.org/doi/pdf/{doi}",
+    "10.1162/": "https://direct.mit.edu/action/showPdf?doi={doi}",
+}
+
+
+def _pdf_links_from_page(html: str, base_url: str) -> list[str]:
+    """PDF links a landing page declares: <meta name="citation_pdf_url">, then <link type="application/pdf">."""
+    from urllib.parse import urljoin
+    soup = BeautifulSoup(html, "html.parser")
+    links = []
+    for meta in soup.find_all("meta"):
+        if (meta.get("name") or meta.get("property") or "").lower() == "citation_pdf_url" and meta.get("content"):
+            links.append(urljoin(base_url, meta["content"].strip()))
+    for link in soup.find_all("link", href=True):
+        if (link.get("type") or "").lower() == "application/pdf":
+            links.append(urljoin(base_url, link["href"].strip()))
+    return links
+
+
+def publisher_pdf_urls(doi: str) -> list[str]:
+    """Candidate publisher PDF URLs for a DOI: those its landing page declares, then the DOI-prefix pattern."""
+    urls: list[str] = []
+    if not doi:
+        return urls
+    from urllib.parse import urljoin
+    try:
+        url = f"https://doi.org/{doi}"
+        for _hop in range(2):          # one <meta http-equiv="refresh"> hop (e.g. Elsevier's linkinghub page)
+            r = E._http_get(url, headers=E.HEADERS, timeout=25, allow_redirects=True)
+            if r.status_code != 200 or "html" not in r.headers.get("content-type", ""):
+                break
+            found = _pdf_links_from_page(r.text, r.url)
+            urls += found
+            m = E._META_REFRESH_RE.search(r.text) if not found and len(r.text) < 6000 else None
+            if not m:
+                break
+            url = urljoin(r.url, m.group(1))
+    except requests.exceptions.Timeout:
+        raise
+    except Exception:
+        pass
+    suffix = doi.split("/", 1)[-1]
+    for prefix, template in _PUBLISHER_PDF_PATTERNS.items():
+        if doi.lower().startswith(prefix):
+            urls.append(template.format(doi=doi, suffix=suffix))
+    if doi.lower().startswith("10.1016/"):              # Elsevier: the PDF address is keyed by PII, not the DOI
+        pii = E._crossref_pii(doi)
+        if pii:
+            urls.append(f"https://www.sciencedirect.com/science/article/pii/{pii}/pdfft?download=true")
+    seen, out = set(), []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def fetch_publisher_pdf(ctx: Ctx, title: str) -> tuple[Optional[dict], Attempt]:
+    """Download the publisher's PDF (through the network's subscription access, and the EZproxy if one is set).
+    Returns ({"kind": "pdf", "payload": bytes, "url": url} | None, the Attempt to log)."""
+    t0 = time.monotonic()
+    ms = lambda: int((time.monotonic() - t0) * 1000)
+    if not ctx.doi:
+        return None, Attempt("Publisher PDF", "skipped", "", 0, "no DOI")
+    try:
+        urls = publisher_pdf_urls(ctx.doi)
+        if not urls:
+            return None, Attempt("Publisher PDF", "no_candidate", "", ms(), "no PDF link on the DOI landing page")
+        for url in urls:
+            data = E.fetch_pdf_bytes(url)
+            if not data or data[:5] != b"%PDF-" or not _pdf_matches_title(data, title):
+                continue
+            return ({"kind": "pdf", "payload": data, "url": url},
+                    Attempt("Publisher PDF", "hit", url, ms(), "validated: PDF header + title words"))
+        return None, Attempt("Publisher PDF", "no_text", urls[0], ms(),
+                             f"{len(urls)} URL(s), none a matching PDF (no access, or the publisher blocks downloads)")
+    except requests.exceptions.Timeout as exc:
+        return None, Attempt("Publisher PDF", "timeout", "", ms(), str(exc)[:120])
+    except Exception as exc:
+        return None, Attempt("Publisher PDF", "error", "", ms(), f"{type(exc).__name__}: {exc}"[:160])
 
 
 def to_legacy_result(ctx: Ctx, identifier: str):

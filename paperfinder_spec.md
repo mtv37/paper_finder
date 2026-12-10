@@ -13,7 +13,7 @@ Origin: the Simons funding-keyword project (`funding_keyword_search.py`), which 
 | `pub_list_url` | optional investigator page to scrape as a late fallback |
 
 Settings are **not** per-paper inputs: they live in `Config` (contact email, workers, per-paper timeout, source order,
-cache dir, `save_raw`, `save_pdf`, network label). The contact email comes from `Config.email` or the
+cache dir, `save_raw`, `save_pdf`, `publisher_pdf`, `pdf_budget`, `file_names`, network label). The contact email comes from `Config.email` or the
 `PAPERFINDER_EMAIL` environment variable; it is never hard-coded.
 
 ## 2. "What do you want" setting: `want`
@@ -33,14 +33,21 @@ cache dir, `save_raw`, `save_pdf`, network label). The contact email comes from 
   `match_notes`
 - **`attempts`:** per-source log `{source, outcome, url, ms, detail, via}`
 - **failure reason** (when `not_found`): `no_match` · `matched_no_text` · `timeout`
-- **text:** `sections` (name -> text), `text_path` (full text file), `raw_path`, `pdf_path`, `pdf_status`
+- **text:** `sections` (name -> text), `text_path` (full text file), `raw_path`, `pdf_path`, `pdf_status`,
+  `pdf_source` (`open_access` · `publisher` · `text_source`: where the saved PDF came from; a publisher PDF obtained
+  through institutional access is never counted as open access)
 - **`can_prove_absence`:** True when the text is complete enough that "keyword not found" means absent
   (full text, or an acknowledgments section), False for metadata-only: the 1 / 0 / blank rule from the funding project.
 
 ## 4. Formats
 - **Canonical:** JSONL, one `PaperResult` per line (append-only, resumable, nested fields), plus a store directory:
-  `results.jsonl`, `texts/<key>.txt`, `raw/<key>.<ext>`, `pdfs/<key>.pdf`.
-- **Merging runs** (e.g. MIT and BU networks): keep the better record per key (more text > higher-priority source > newer).
+  `results.jsonl`, `texts/<key>.txt`, `raw/<key>.<ext>`, `pdfs/<key>.pdf`. With `file_names="author_journal_year"`
+  the files are named `Surname_Journal_Year` instead; names are recorded per paper in `file_names.json`, so a re-run
+  reuses a paper's name and a different paper with the same name gets `_2`, `_3`, ... (nothing is overwritten).
+- **Merging runs** (e.g. MIT and BU networks): keep the better record per key (more text > higher-priority source >
+  a saved PDF > newer). `--retry-missing-pdf` re-runs only papers without a saved PDF.
+- **Citation keys** from BibTeX are the result keys: placeholder keys (empty, `nokey`) fall back to the title hash, and a
+  real key reused by a different paper gets `-2`, `-3`, ...
 - **Adapters:** read CSV / xlsx / JSONL / plain text (one DOI or title per line) with configurable column names;
   write JSONL / CSV / xlsx (flat). BibTeX / RIS readers included.
 
@@ -58,7 +65,14 @@ cache dir, `save_raw`, `save_pdf`, network label). The contact email comes from 
   is requested separately when `save_pdf` is set and the text came from XML/HTML; every paper carries a per-source
   `attempts` log; BibTeX and RIS can be read; each source's parsing has fixture tests; the funding CLI moved to
   `funding_cli.py` and finds papers through the pipeline (equivalence-tested against the original).
-- **Still open:** moving each lookup function out of `_engine.py` into its own module; per-run (not process-wide) settings.
+- **Stage 3 (built, Dec 2026):** publisher PDF download (`publisher_pdf`, after the OA-PDF try; landing-page
+  `citation_pdf_url` incl. Elsevier's redirect page, then DOI-prefix PDF addresses; own time budget), `pdf_source`,
+  author_journal_year file names, unique BibTeX keys, Europe PMC PDF address for PMC papers, the downloaded PDF
+  becoming the text when the search found less, `oa_report.py` (Unpaywall open-access status per paper + counts).
+  Intended downstream use: gathering PDFs for computational reproducibility audits (mcfrank/claude-skills
+  `reproducibility-audit`), which need the PDF itself and the paper's data/code/prereg links.
+- **Still open:** scanning saved texts for data/code/preregistration links (OSF, GitHub, OpenNeuro, Dryad) to triage
+  which papers can be audited; moving each lookup function out of `_engine.py` into its own module; per-run (not process-wide) settings.
 
 ## 7. Caveats
 - PDFs are validated (`%PDF` header, not a login page) before saving. Paywalled PDFs only work from a network with access;

@@ -123,6 +123,7 @@ class PaperResult:
     raw_path: str = ""
     pdf_path: str = ""
     pdf_status: str = ""              # saved | not_pdf | not_requested | not_available
+    pdf_source: str = ""              # open_access | publisher | text_source  (only when pdf_status == saved)
     text_chars: int = 0
     can_prove_absence: bool = False
     # carried through from the input

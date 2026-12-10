@@ -155,6 +155,7 @@ def test_store_merge_and_resume():
         assert a.done_keys() == {"1", "2", "3", "4"}
         assert a.done_keys(retry_not_found=True) == {"1", "2", "3"}
         assert a.done_keys(retry_extents=["metadata_only"]) == {"1", "2", "3", "4"}
+        assert a.done_keys(retry_missing_pdf=True) == set()           # none of these records has a saved PDF
 
 
 def test_io_roundtrip():
@@ -345,6 +346,121 @@ def test_open_access_pdf_requested_when_text_came_from_xml():
                     assert not r.pdf_path and oa[0]["outcome"] in ("no_text", "no_candidate")
         finally:
             _restore(saved)
+
+
+def test_publisher_pdf_only_when_no_open_access_copy():
+    from paperfinder import pipeline as P
+    title = "Neuronal Development Across Cortical Layers"
+    good = _pdf(title + " Abstract. We study neuronal development.")
+    nature = "https://www.nature.com/articles/s41467-018-0001.pdf"
+    cases = [  # (OA URL, publisher_pdf flag, expected pdf_source, expected Publisher PDF outcome or None)
+        ("https://oa.example/p.pdf", True, "open_access", None),      # OA copy found: publisher never asked
+        (None, True, "publisher", "hit"),                             # no OA copy: publisher PDF via DOI pattern
+        (None, False, "", None),                                      # no OA copy, option off: nothing
+    ]
+    for oa_url, flag, expect_src, expect_pub in cases:
+        _no_network(); _mock_pmc(XML_ACK)
+        urls = {nature: good, "https://oa.example/p.pdf": good}
+        saved = _patched(unpaywall_oa_url=lambda d, u=oa_url: u, semantic_scholar_lookup=lambda *a, **k: None,
+                         fetch_pdf_bytes=E._remember_url(lambda url, *a, **k: urls.get(url)))
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                cfg = pf.Config(cache_dir=d, save_pdf=True, publisher_pdf=flag, paper_timeout=0)
+                r = pf.find_paper(PaperRef(title=title, doi="10.1038/s41467-018-0001", year=2020), config=cfg)
+                assert r.pdf_source == expect_src, (oa_url, flag, r.pdf_source, r.attempts[-2:])
+                pub = [x for x in r.attempts if x["source"] == "Publisher PDF"]
+                assert [x["outcome"] for x in pub] == ([expect_pub] if expect_pub else []), pub
+                assert (r.pdf_status == "saved") == bool(expect_src)
+                if expect_src == "publisher":
+                    assert pub[0]["url"] == nature, pub
+                    assert Path(r.pdf_path).read_bytes() == good
+                assert r.format == "xml"                       # the text still came from PMC either way
+        finally:
+            _restore(saved)
+    html = ('<html><head><meta name="citation_pdf_url" content="/doi/pdf/10.1/x">'
+            '<link rel="alternate" type="application/pdf" href="https://cdn.example/x.pdf"></head></html>')
+    assert P._pdf_links_from_page(html, "https://pub.example/doi/full/10.1/x") == [
+        "https://pub.example/doi/pdf/10.1/x", "https://cdn.example/x.pdf"]
+
+
+def _long_pdf(title, pages=6):
+    import fitz
+    d = fitz.open()
+    body = (title + ". ") + ("We measured responses in the temporo-parietal junction across many participants. " * 14)
+    for _ in range(pages):
+        d.new_page().insert_textbox(fitz.Rect(50, 50, 550, 800), body, fontsize=9)
+    return d.tobytes()
+
+
+def test_pdf_becomes_the_text_when_search_found_nothing():
+    title = "Neuronal Development Across Cortical Layers"
+    pdf = _long_pdf(title)
+    _no_network(); _mock_pmc(XML_ACK)
+    E.doi_to_pmcid = lambda d: None                    # not in PMC: every text source fails (no network)
+    nature = "https://www.nature.com/articles/s41467-018-0001.pdf"
+    saved = _patched(unpaywall_oa_url=lambda d: None, semantic_scholar_lookup=lambda *a, **k: None,
+                     fetch_pdf_bytes=E._remember_url(lambda url, *a, **k: pdf if url == nature else None))
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            cfg = pf.Config(cache_dir=d, save_pdf=True, publisher_pdf=True, paper_timeout=0,
+                            file_names="author_journal_year")
+            r = pf.find_paper(PaperRef(title=title, doi="10.1038/s41467-018-0001", year=2018,
+                                       authors=["Saxe, Rebecca"], journal="Nature Communications"), config=cfg)
+            assert r.pdf_source == "publisher" and r.text_source == "Publisher PDF", (r.text_source, r.pdf_source)
+            assert r.extent == "full_text" and r.format == "pdf" and not r.failure_reason and r.text_chars > 5000
+            assert Path(r.text_path).name == "Saxe_NatureCommunications_2018.txt"
+            assert Path(r.pdf_path).name == "Saxe_NatureCommunications_2018.pdf"
+            assert "temporo-parietal" in Path(r.text_path).read_text()
+    finally:
+        _restore(saved)
+
+
+def test_publisher_pdf_urls_follow_refresh_page():
+    from paperfinder import pipeline as P
+
+    class Resp:
+        def __init__(self, url, text):
+            self.url, self.text, self.status_code, self.headers = url, text, 200, {"content-type": "text/html"}
+    pages = {
+        "https://doi.org/10.1016/j.neuron.2020.01.001": Resp(
+            "https://linkinghub.elsevier.com/retrieve/pii/S0896627320300011",
+            '<meta http-equiv="refresh" content="2;url=/science/article/pii/S0896627320300011">'),
+        "https://linkinghub.elsevier.com/science/article/pii/S0896627320300011": Resp(
+            "https://www.cell.com/neuron/fulltext/S0896-6273(20)30001-1",
+            '<meta name="citation_pdf_url" content="https://www.cell.com/action/showPdf?pii=S0896-6273%2820%2930001-1">'),
+    }
+    saved = _patched(_http_get=lambda url, **k: pages[url], _crossref_pii=lambda d: "S0896627320300011")
+    try:
+        urls = P.publisher_pdf_urls("10.1016/j.neuron.2020.01.001")
+    finally:
+        _restore(saved)
+    assert urls == ["https://www.cell.com/action/showPdf?pii=S0896-6273%2820%2930001-1",
+                    "https://www.sciencedirect.com/science/article/pii/S0896627320300011/pdfft?download=true"], urls
+
+
+def test_store_prefers_record_with_pdf_and_retries_missing_pdf():
+    from paperfinder.store import Store
+    with tempfile.TemporaryDirectory() as d:
+        st = Store(d)
+        old = PaperResult(key="p", extent="full_text", text_source="PMC XML (PMC1)", retrieved_at="2026-01-01")
+        st.append(old)
+        assert st.done_keys() == {"p"} and st.done_keys(retry_missing_pdf=True) == set()
+        st.append(PaperResult(key="p", extent="full_text", text_source="PMC XML (PMC1)", retrieved_at="2026-02-01",
+                              pdf_status="saved", pdf_source="publisher", pdf_path="x.pdf"))
+        st.append(PaperResult(key="p", extent="full_text", text_source="PMC XML (PMC1)", retrieved_at="2026-03-01",
+                              pdf_status="not_available"))           # a later re-run without a PDF must not win
+        assert st.load()["p"].pdf_path == "x.pdf"
+        assert st.done_keys(retry_missing_pdf=True) == {"p"}
+
+
+def test_oa_report_does_not_count_publisher_pdfs():
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    import oa_report
+    att = lambda src: [{"source": src, "outcome": "hit"}]
+    assert oa_report._pdf_source({"pdf_status": "saved", "pdf_source": "publisher"}) == "publisher"
+    assert oa_report._pdf_source({"pdf_status": "saved", "attempts": att("Publisher PDF")}) == "publisher"
+    assert oa_report._pdf_source({"pdf_status": "saved", "attempts": att("OA PDF")}) == "open_access"
+    assert oa_report._pdf_source({"pdf_status": "not_available"}) == ""
 
 
 def test_bibtex_keys_made_unique():

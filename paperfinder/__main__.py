@@ -28,11 +28,12 @@ def cmd_find(args) -> None:
     store = Store(args.store or out.with_suffix("").as_posix() + "_store")
     cfg = Config(email=args.email or "", workers=args.workers, paper_timeout=args.paper_timeout,
                  cache_dir=str(store.root), save_raw=args.save_raw, save_pdf=args.save_pdf, network=args.network,
-                 file_names=args.file_names)
+                 file_names=args.file_names, publisher_pdf=args.publisher_pdf)
     retry = set()
     if args.retry_extent:
         retry |= set(args.retry_extent)
-    skip = store.done_keys(retry_not_found=args.retry_not_found, retry_extents=retry)
+    skip = store.done_keys(retry_not_found=args.retry_not_found, retry_extents=retry,
+                           retry_missing_pdf=args.retry_missing_pdf)
     keys = {r.key for r in refs}
     todo = [r for r in refs if r.key not in skip]
     print(f"{len(refs)} papers in input ({len(keys)} distinct); {len(keys & skip)} already done; "
@@ -80,10 +81,15 @@ def main(argv=None) -> None:
     f.add_argument("--save-raw", action="store_true", help="keep the raw XML/HTML source")
     f.add_argument("--save-pdf", action="store_true", help="keep the PDF when the source was a PDF")
     f.add_argument("--network", default="", help="label for where this ran, e.g. MIT or BU")
+    f.add_argument("--publisher-pdf", action="store_true",
+                   help="with --save-pdf: when there is no open-access PDF, download the publisher's PDF using this "
+                        "network's access (e.g. an institutional subscription); recorded as pdf_source=publisher")
     f.add_argument("--file-names", choices=["key", "author_journal_year"], default="key",
                    help="name saved PDFs/texts by paper key (default) or FirstAuthorSurname_Journal_Year "
                         "(a clash with a different paper gets _2, _3, ...; nothing is overwritten)")
     f.add_argument("--retry-not-found", action="store_true")
+    f.add_argument("--retry-missing-pdf", action="store_true",
+                   help="also re-run papers that have no saved PDF (e.g. a second pass with --publisher-pdf)")
     f.add_argument("--retry-extent", action="append", choices=[e.value for e in Extent],
                    help="also re-run papers whose result had this extent (repeatable)")
     f.add_argument("--check", action="append", metavar="NAME=REGEX", help="keyword check to run on the text")

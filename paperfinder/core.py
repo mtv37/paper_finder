@@ -29,6 +29,9 @@ class Config:
     save_pdf: bool = False           # write the PDF to pdfs/<key>.pdf when the source was a PDF
     network: str = ""                # free-text label of where this ran (e.g. "MIT", "BU")
     file_names: str = "key"          # "key" (<key>.pdf) or "author_journal_year" (Surname_Journal_2020.pdf)
+    publisher_pdf: bool = False      # with save_pdf: if no open-access PDF, download the publisher's PDF using
+                                     # this network's access (logged as "Publisher PDF"; never counted as open access)
+    pdf_budget: float = 90.0         # seconds for the PDF downloads, on top of paper_timeout; 0 = no limit
 
 
 _config_lock = threading.Lock()
@@ -113,18 +116,27 @@ def find_paper(ref: PaperRef | dict, want: str | Want = Want.ACKNOWLEDGMENTS,
             if ctx.satisfied:
                 break
         pdf = None
+        pdf_source = ""
         if config.save_pdf and config.cache_dir:
             have_pdf = best and best[1] and (best[1].payload or {}).get("kind") == "pdf"
             if not have_pdf:
                 src_ctx = best[0] if best else last_ctx
                 title = ref.title or (src_ctx.title if src_ctx else "")
                 if src_ctx is not None and title:
+                    # The PDF downloads get their own time budget: a long search must not starve them.
+                    E._tls.deadline = time.monotonic() + config.pdf_budget if config.pdf_budget > 0 else None
                     E._tls.capture = {}
                     try:
                         pdf, att = P.fetch_oa_pdf(src_ctx, title)
+                        attempts.append(dict(att.to_dict(), via="oa_pdf"))
+                        if pdf:
+                            pdf_source = "open_access"
+                        elif config.publisher_pdf:
+                            pdf, att = P.fetch_publisher_pdf(src_ctx, title)
+                            attempts.append(dict(att.to_dict(), via="publisher_pdf"))
+                            pdf_source = "publisher" if pdf else ""
                     finally:
                         E._tls.capture = None
-                    attempts.append(dict(att.to_dict(), via="oa_pdf"))
     finally:
         E._tls.deadline = None
 
@@ -135,6 +147,8 @@ def find_paper(ref: PaperRef | dict, want: str | Want = Want.ACKNOWLEDGMENTS,
         out.pdf_status = "not_requested" if not config.save_pdf else "not_available"
         if pdf:
             _save_files(out, {}, pdf, config)
+            _set_pdf_source(out, {}, pdf_source)
+            _text_from_pdf(out, pdf, pdf_source, config)
         return out
     ctx, cand = best
     out.resolved_id, out.doi, out.matched_title = ctx.resolved_id, ctx.doi or "", ctx.title
@@ -165,7 +179,43 @@ def find_paper(ref: PaperRef | dict, want: str | Want = Want.ACKNOWLEDGMENTS,
         out.failure_reason = ("timeout" if timed_out else
                               "matched_no_text" if (out.doi or out.resolved_id) else "no_match")
     _save_files(out, good, pdf, config)
+    _set_pdf_source(out, good, pdf_source)
+    if pdf:
+        _text_from_pdf(out, pdf, pdf_source, config)
     return out
+
+
+_MIN_PDF_TEXT = 5000     # characters: less than this is a cover page or a scan without a text layer
+
+
+def _text_from_pdf(out: PaperResult, pdf: dict, pdf_source: str, config: Config) -> None:
+    """When the search found less than the full text but a PDF was downloaded (open-access or publisher), the PDF
+    becomes the text source: extent full_text, format pdf, text saved like any other."""
+    if out.extent == Extent.FULL_TEXT.value or out.pdf_status != "saved":
+        return
+    text = E.payload_to_text("pdf", pdf["payload"])
+    if len(text) < _MIN_PDF_TEXT:
+        return
+    out.text_source = "Publisher PDF" if pdf_source == "publisher" else "OA PDF"
+    out.extent, out.extent_basis, out.format = Extent.FULL_TEXT.value, "measured", "pdf"
+    out.version = Version.PUBLISHED.value if pdf_source == "publisher" else out.version
+    out.url, out.text_chars, out.failure_reason, out.can_prove_absence = pdf.get("url", ""), len(text), "", True
+    if config.save_text and config.cache_dir:
+        p = Path(out.pdf_path).parent.parent / "texts" / (Path(out.pdf_path).stem + ".txt")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        out.text_path = str(p)
+
+
+def _set_pdf_source(out: PaperResult, good: dict, pdf_source: str) -> None:
+    """Where the saved PDF came from: open_access (an OA copy), publisher (this network's access), or
+    text_source (the source that gave the text was itself a PDF: see text_source / url)."""
+    if out.pdf_status != "saved":
+        out.pdf_source = ""
+    elif good and good.get("kind") == "pdf":
+        out.pdf_source = "text_source"
+    else:
+        out.pdf_source = pdf_source
 
 
 def _sections_from_text(funding_text: str) -> dict:

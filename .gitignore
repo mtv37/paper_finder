@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.DS_Store
+# run outputs and downloaded papers stay out of this public repo
+*_store/
+*.pdf
