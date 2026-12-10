@@ -27,7 +27,8 @@ def cmd_find(args) -> None:
     out = Path(args.output)
     store = Store(args.store or out.with_suffix("").as_posix() + "_store")
     cfg = Config(email=args.email or "", workers=args.workers, paper_timeout=args.paper_timeout,
-                 cache_dir=str(store.root), save_raw=args.save_raw, save_pdf=args.save_pdf, network=args.network)
+                 cache_dir=str(store.root), save_raw=args.save_raw, save_pdf=args.save_pdf, network=args.network,
+                 file_names=args.file_names)
     retry = set()
     if args.retry_extent:
         retry |= set(args.retry_extent)
@@ -79,6 +80,9 @@ def main(argv=None) -> None:
     f.add_argument("--save-raw", action="store_true", help="keep the raw XML/HTML source")
     f.add_argument("--save-pdf", action="store_true", help="keep the PDF when the source was a PDF")
     f.add_argument("--network", default="", help="label for where this ran, e.g. MIT or BU")
+    f.add_argument("--file-names", choices=["key", "author_journal_year"], default="key",
+                   help="name saved PDFs/texts by paper key (default) or FirstAuthorSurname_Journal_Year "
+                        "(a clash with a different paper gets _2, _3, ...; nothing is overwritten)")
     f.add_argument("--retry-not-found", action="store_true")
     f.add_argument("--retry-extent", action="append", choices=[e.value for e in Extent],
                    help="also re-run papers whose result had this extent (repeatable)")

@@ -347,6 +347,46 @@ def test_open_access_pdf_requested_when_text_came_from_xml():
             _restore(saved)
 
 
+def test_bibtex_keys_made_unique():
+    from paperfinder.io import read_bibtex
+    bib = """
+@article{nokey, title = {Paper A}, year = {2020}}
+@article{nokey, title = {Paper B}, year = {2021}}
+@article{, title = {Paper C}, year = {2022}}
+@article{smith2020, title = {Paper D}, year = {2020}, doi = {10.1/d}}
+@article{smith2020, title = {Paper E}, year = {2017}, doi = {10.1/e}}
+@article{smith2020, title = {Paper D}, year = {2020}, doi = {10.1/D}}
+"""
+    refs = [PaperRef.from_dict(r) for r in read_bibtex(bib)]
+    keys = [r.key for r in refs]
+    assert keys[3] == "smith2020" and keys[4] == "smith2020-2" and keys[5] == "smith2020", keys  # repeat of D kept
+    assert "nokey" not in keys and "" not in keys
+    assert len(set(keys[:5])) == 5, keys        # five different papers, five keys
+
+
+def test_author_journal_year_file_names():
+    from paperfinder import core
+    ref = {"authors": ["Bruneau, Emile", "Saxe, Rebecca"], "journal": "Journal of Experimental Psychology: General",
+           "year": 2018}
+    assert core.author_journal_year(ref) == "Bruneau_JournalExperimentalPsychologyGeneral_2018"
+    assert core.author_journal_year({"authors": "Gräff, J|X, Y", "journal": "", "year": None}) == "Graff_NoJournal_nd"
+    with tempfile.TemporaryDirectory() as d:
+        cfg = pf.Config(cache_dir=d, save_pdf=True, file_names="author_journal_year")
+        pdf = {"kind": "pdf", "payload": b"%PDF-1.4 x", "url": "u"}
+        paths = []
+        for key in ("k1", "k2", "k1", "k3"):            # k1 and k2 clash; k1 re-run; k3 saves nothing
+            r = PaperResult(key=key, ref=ref, extent="full_text")
+            core._save_files(r, pdf if key != "k3" else {}, None, cfg)
+            paths.append(Path(r.pdf_path).name if r.pdf_path else "")
+        assert paths == ["Bruneau_JournalExperimentalPsychologyGeneral_2018.pdf",
+                         "Bruneau_JournalExperimentalPsychologyGeneral_2018_2.pdf",
+                         "Bruneau_JournalExperimentalPsychologyGeneral_2018.pdf", ""], paths
+        assert len(list((Path(d) / "pdfs").iterdir())) == 2
+        r = PaperResult(key="k4", ref=ref, extent="full_text")          # next clash after the k3 no-file paper
+        core._save_files(r, pdf, None, cfg)
+        assert r.pdf_path.endswith("_2018_3.pdf"), r.pdf_path
+
+
 
 if __name__ == "__main__":
     fails = 0

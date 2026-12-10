@@ -36,6 +36,16 @@ python -m paperfinder merge run_MIT_store run_BU_store      # keep the better re
 Input: .xlsx / .csv / .tsv / .jsonl / .bib / .ris / .txt (one DOI, PMID, PMCID or title per line). Column names are matched
 case-insensitively (ARTICLE_TITLE, JOURNAL_NAME, ... are recognised). Runs are resumable: results are appended to
 `<output>_store/results.jsonl` as they finish.
+`--file-names author_journal_year` names saved files `FirstAuthorSurname_Journal_Year` (e.g.
+`Bruneau_JournalExperimentalPsychologyGeneral_2018.pdf`) instead of by key. The names are recorded in
+`<store>/file_names.json`: a re-run of the same paper reuses its name, and a different paper with the same name gets
+`_2`, `_3`, ... so nothing is overwritten.
+
+## Open-access report
+After a run, `python oa_report.py <output>_store/results.jsonl --email you@example.edu` asks Unpaywall whether each
+paper is open access and writes `oa_report.csv` (open access / not open access / unknown, OA type and host, PDF saved or
+not) next to the store, then prints the counts. A paper also counts as open access when it is in PubMed Central or an
+open-access PDF was downloaded. Papers without a DOI are `unknown` unless one of those applies.
 
 ## Layout
 | file | role |

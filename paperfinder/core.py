@@ -1,8 +1,11 @@
 """find_paper / find_papers: the public entry points."""
 from __future__ import annotations
 
+import json
 import os
+import re
 import threading
+import unicodedata
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -25,6 +28,7 @@ class Config:
     save_raw: bool = False           # write the raw XML/HTML/PDF source to raw/<key>.<ext>
     save_pdf: bool = False           # write the PDF to pdfs/<key>.pdf when the source was a PDF
     network: str = ""                # free-text label of where this ran (e.g. "MIT", "BU")
+    file_names: str = "key"          # "key" (<key>.pdf) or "author_journal_year" (Surname_Journal_2020.pdf)
 
 
 _config_lock = threading.Lock()
@@ -175,21 +179,74 @@ def _sections_from_text(funding_text: str) -> dict:
     return sections or {"text": funding_text}
 
 
+FILE_NAMING = ("key", "author_journal_year")
+_JOURNAL_STOP = {"of", "the", "and", "for", "in", "on", "a", "an", "to", "at"}
+_names_lock = threading.Lock()
+
+
+def _ascii(s: str) -> str:
+    return unicodedata.normalize("NFKD", str(s or "")).encode("ascii", "ignore").decode()
+
+
+def author_journal_year(ref: dict) -> str:
+    """Surname_Journal_Year from the reference, e.g. Bruneau_JournalExperimentalPsychologyGeneral_2018."""
+    authors = ref.get("authors") or []
+    if isinstance(authors, str):
+        authors = [a for a in authors.split("|") if a.strip()]
+    surname = re.sub(r"[^A-Za-z0-9]", "", _ascii(authors[0].split(",")[0])) if authors else ""
+    words = re.findall(r"[A-Za-z0-9]+", _ascii(ref.get("journal", "")))
+    journal = "".join(w if w.isupper() else w[:1].upper() + w[1:] for w in words if w.lower() not in _JOURNAL_STOP)
+    return f"{surname or 'Anon'}_{journal[:40] or 'NoJournal'}_{ref.get('year') or 'nd'}"
+
+
+def _file_base(out: PaperResult, config: Config) -> str:
+    """The file name stem for this paper's saved files. With author_journal_year, names are recorded per paper in
+    <cache_dir>/file_names.json: the same paper keeps its name on re-runs, and a different paper whose name would
+    clash gets _2, _3, ... so nothing is overwritten."""
+    if config.file_names != "author_journal_year":
+        return out.key
+    index_path = Path(config.cache_dir) / "file_names.json"
+    with _names_lock:
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            index = {}
+        if out.key in index:
+            return index[out.key]
+        base = author_journal_year(out.ref or {})
+        taken = set(index.values())
+        name, n = base, 1
+        while name in taken:
+            n += 1
+            name = f"{base}_{n}"
+        index[out.key] = name
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = index_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(index_path)
+        return name
+
+
 def _save_files(out: PaperResult, good: dict, oa_pdf: Optional[dict], config: Config) -> None:
     out.pdf_status = "not_requested"
     if not config.cache_dir:
         return
     root = Path(config.cache_dir)
-    key = out.key
+    _base: list = []
+
+    def stem() -> str:                     # reserve a file name only when a file is actually written
+        if not _base:
+            _base.append(_file_base(out, config))
+        return _base[0]
     if good and config.save_text and out.extent in (Extent.FULL_TEXT.value, Extent.ARTICLE_PAGE.value):
         text = E.payload_to_text(good["kind"], good["payload"])
         if text:
-            p = root / "texts" / f"{key}.txt"
+            p = root / "texts" / f"{stem()}.txt"
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text, encoding="utf-8")
             out.text_path = str(p)
     if good and config.save_raw and good["kind"] in ("xml", "html"):
-        p = root / "raw" / f"{key}.{good['kind']}"
+        p = root / "raw" / f"{stem()}.{good['kind']}"
         p.parent.mkdir(parents=True, exist_ok=True)
         data = good["payload"]
         p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
@@ -199,7 +256,7 @@ def _save_files(out: PaperResult, good: dict, oa_pdf: Optional[dict], config: Co
         if src:
             data = src["payload"]
             if isinstance(data, bytes) and data[:5] == b"%PDF-":
-                p = root / "pdfs" / f"{key}.pdf"
+                p = root / "pdfs" / f"{stem()}.pdf"
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(data)
                 out.pdf_path, out.pdf_status = str(p), "saved"

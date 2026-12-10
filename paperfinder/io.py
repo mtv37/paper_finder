@@ -136,6 +136,30 @@ def read_bibtex(text: str) -> list[dict]:
                      "publisher": _untex(f.get("publisher", "")), "doi": doi,
                      "pmid": f.get("pmid", ""), "pmcid": f.get("pmcid", ""),
                      "arxiv_id": f.get("eprint", "") if "arxiv" in f.get("archiveprefix", f.get("eprinttype", "")).lower() else ""})
+    return _unique_bib_keys(rows)
+
+
+_PLACEHOLDER_KEYS = {"", "nokey", "key", "citekey", "unknown"}
+
+
+def _unique_bib_keys(rows: list[dict]) -> list[dict]:
+    """Citation keys become result keys, so they must be unique. A placeholder key (empty, `nokey`, ...) is dropped so
+    the paper gets the usual title/year/author hash; a real key used by a *different* paper gets `-2`, `-3`, ...
+    The same paper listed twice under one key keeps the key (it is searched once)."""
+    seen: dict = {}
+    for r in rows:
+        k = r["key"].strip()
+        if k.lower() in _PLACEHOLDER_KEYS:
+            r["key"] = ""
+            continue
+        ident = (r["doi"].lower() or " ".join(r["title"].lower().split()), r["year"])
+        if k not in seen:
+            seen[k] = [ident]
+            continue
+        if ident in seen[k]:
+            continue
+        seen[k].append(ident)
+        r["key"] = f"{k}-{len(seen[k])}"
     return rows
 
 
