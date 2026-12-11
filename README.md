@@ -51,6 +51,26 @@ case-insensitively (ARTICLE_TITLE, JOURNAL_NAME, ... are recognised). Runs are r
 `<store>/file_names.json`: a re-run of the same paper reuses its name, and a different paper with the same name gets
 `_2`, `_3`, ... so nothing is overwritten.
 
+## Author affiliations
+Which papers have an author from a given department? `affiliations.py` collects each author's affiliations from
+OpenAlex (`raw_affiliation_strings`, 50 DOIs per request), merged with the publisher's landing-page meta tags
+(`citation_author_institution`, which keep the secondary affiliations OpenAlex sometimes drops); Crossref is asked
+only when neither has any. Checks are regexes tested against each affiliation string on its own; the result per paper
+is 1 / 0 / blank (blank = no affiliation data, cannot tell) plus the matching authors. The `mit_bcs` preset gives
+`MIT_BCS_dept` (Brain and Cognitive Sciences + MIT in the same affiliation, so Rochester's BCS does not count),
+`MIT_McGovern`, `MIT_Picower` and `MIT_any`.
+```
+python affiliation_report.py papers.csv -o papers_MIT_BCS.csv --email you@example.edu          # prints the hits
+                       # also writes papers_MIT_BCS_MIT_authors.csv: every paper with an MIT-affiliated author,
+                       # columns DOI, Citation (APA style, from OpenAlex), BCS, Picower, McGovern (True/False)
+python -m paperfinder affiliations papers.csv -o out.xlsx --affiliation-preset mit_bcs \
+       --affiliation-check Harvard_Psych="Psychology.*Harvard"
+python -m paperfinder find papers.csv -o out.jsonl --want full_text --affiliation-preset mit_bcs   # with the text search
+```
+In the library: `Config(affiliations=True)` fills `PaperResult.authors_affiliations` (`[{name, affiliations,
+institutions, sources}]`) and `affiliation_sources`; `get_affiliations(doi)`, `get_affiliations_many(dois)` and
+`check_affiliations(authors, checks)` work on their own. A DOI column may be called `doi`, `doi_url` or `paper_link`.
+
 ## Open-access report
 After a run, `python oa_report.py <output>_store/results.jsonl --email you@example.edu` asks Unpaywall whether each
 paper is open access and writes `oa_report.csv` (open access / not open access / unknown, OA type and host, PDF saved or
@@ -65,6 +85,7 @@ open-access PDF was downloaded; a PDF from the publisher (`--publisher-pdf`) nev
 | `_engine.py` | HTTP + settings, matching/verification, extractors and the lookup functions the sources call |
 | `funding_cli.py` | the funding-keyword application: CLI, xlsx/csv writers, merge / reclassify / audit tools |
 | `io.py`, `store.py`, `keywords.py` | readers/writers (csv, xlsx, jsonl, BibTeX, RIS), JSONL store, keyword checks |
+| `affiliations.py`, `affiliation_report.py` | author affiliations (OpenAlex + landing page + Crossref), affiliation checks and presets, the report script |
 
 ## The funding project
 `funding_keyword_search.py` launches `paperfinder/funding_cli.py`, which finds papers through the same source pipeline
@@ -73,7 +94,7 @@ requires identical results and call order). The email is no longer hard-coded: u
 
 ## Tests (all offline)
 `python tests/test_paperfinder.py` (library), `python tests/test_pipeline_equivalence.py` (new pipeline == original),
-`python tests/test_sources.py` (each source's parsing against canned responses).
+`python tests/test_sources.py` (each source's parsing against canned responses), `python tests/test_affiliations.py`.
 
 ## Known limits
 * Settings (email, timeout) are process-wide; run one `Config` per process.

@@ -71,6 +71,12 @@ cache dir, `save_raw`, `save_pdf`, `publisher_pdf`, `pdf_budget`, `file_names`, 
   becoming the text when the search found less, `oa_report.py` (Unpaywall open-access status per paper + counts).
   Intended downstream use: gathering PDFs for computational reproducibility audits (mcfrank/claude-skills
   `reproducibility-audit`), which need the PDF itself and the paper's data/code/prereg links.
+- **Author affiliations (built, Dec 2026):** `affiliations.py`: OpenAlex `raw_affiliation_strings` (batched, 50 DOIs
+  per request) merged per author with the DOI landing page's `citation_author_institution` tags, Crossref as a fallback;
+  `Config.affiliations` fills `PaperResult.authors_affiliations` / `affiliation_sources` (logged as an `Affiliations`
+  attempt); affiliation checks (regex per affiliation string, 1 / 0 / None) with presets (`mit_bcs`: BCS department +
+  MIT in one string, McGovern, Picower, any MIT); `python -m paperfinder affiliations` and `affiliation_report.py` for
+  affiliation-only runs; a DOI column may be named `paper_link`, and notes after a DOI are dropped.
 - **Still open:** scanning saved texts for data/code/preregistration links (OSF, GitHub, OpenNeuro, Dryad) to triage
   which papers can be audited; moving each lookup function out of `_engine.py` into its own module; per-run (not process-wide) settings.
 

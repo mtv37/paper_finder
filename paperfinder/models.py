@@ -64,7 +64,10 @@ class PaperRef:
             self.year = int(float(self.year)) if self.year not in (None, "", "nan") else None
         except (TypeError, ValueError):
             self.year = None
-        self.doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", (self.doi or "").strip(), flags=re.I)
+        self.doi = re.sub(r"^https?://(dx\.)?doi\.org/", "", str(self.doi or "").strip(), flags=re.I)
+        m = re.match(r"10\.\d{4,9}/\S+", self.doi)
+        if m:                                       # drop trailing notes: "10.3390/x (journal article id ...)"
+            self.doi = m.group(0).rstrip(".,;")
         if not self.key:
             self.key = self.make_key()
 
@@ -126,6 +129,9 @@ class PaperResult:
     pdf_source: str = ""              # open_access | publisher | text_source  (only when pdf_status == saved)
     text_chars: int = 0
     can_prove_absence: bool = False
+    # authors and where they were (Config.affiliations): [{"name", "affiliations", "institutions", "sources"}]
+    authors_affiliations: list = field(default_factory=list)
+    affiliation_sources: list = field(default_factory=list)   # sources that gave affiliation text
     # carried through from the input
     ref: dict = field(default_factory=dict)
 

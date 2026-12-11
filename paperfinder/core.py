@@ -32,6 +32,8 @@ class Config:
     publisher_pdf: bool = False      # with save_pdf: if no open-access PDF, download the publisher's PDF using
                                      # this network's access (logged as "Publisher PDF"; never counted as open access)
     pdf_budget: float = 90.0         # seconds for the PDF downloads, on top of paper_timeout; 0 = no limit
+    affiliations: bool = False       # also collect author affiliations (OpenAlex + DOI landing page, Crossref fallback)
+    affiliation_sources: tuple = ("openalex", "landing_page", "crossref")
 
 
 _config_lock = threading.Lock()
@@ -149,6 +151,7 @@ def find_paper(ref: PaperRef | dict, want: str | Want = Want.ACKNOWLEDGMENTS,
             _save_files(out, {}, pdf, config)
             _set_pdf_source(out, {}, pdf_source)
             _text_from_pdf(out, pdf, pdf_source, config)
+        _add_affiliations(out, ref, config)
         return out
     ctx, cand = best
     out.resolved_id, out.doi, out.matched_title = ctx.resolved_id, ctx.doi or "", ctx.title
@@ -182,7 +185,26 @@ def find_paper(ref: PaperRef | dict, want: str | Want = Want.ACKNOWLEDGMENTS,
     _set_pdf_source(out, good, pdf_source)
     if pdf:
         _text_from_pdf(out, pdf, pdf_source, config)
+    _add_affiliations(out, ref, config)
     return out
+
+
+def _add_affiliations(out: PaperResult, ref: PaperRef, config: Config) -> None:
+    """Config.affiliations: fill authors_affiliations from the resolved (or given) DOI. Never raises."""
+    doi = out.doi or ref.doi
+    if not config.affiliations or not doi:
+        return
+    from .affiliations import get_affiliations
+    t0 = time.monotonic()
+    try:
+        res = get_affiliations(doi, config.affiliation_sources)
+        out.authors_affiliations, out.affiliation_sources = res["authors"], res["sources_used"]
+        outcome = "hit" if res["sources_used"] else "no_text"
+        detail = ", ".join(res["sources_used"]) or "no affiliation text"
+    except Exception as exc:
+        outcome, detail = "error", f"{type(exc).__name__}: {exc}"[:200]
+    out.attempts.append({"source": "Affiliations", "outcome": outcome, "url": "https://doi.org/" + doi,
+                         "ms": int((time.monotonic() - t0) * 1000), "detail": detail, "via": "doi"})
 
 
 _MIN_PDF_TEXT = 5000     # characters: less than this is a cover page or a scan without a text layer

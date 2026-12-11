@@ -17,7 +17,7 @@ ALIASES = {
     "year": ["year", "article_year", "pub_year", "publication_year"],
     "journal": ["journal", "journal_name", "venue", "source"],
     "publisher": ["publisher"],
-    "doi": ["doi"],
+    "doi": ["doi", "doi_url", "paper_link"],
     "pmid": ["pmid"],
     "pmcid": ["pmcid"],
     "arxiv_id": ["arxiv_id", "arxiv"],
@@ -251,6 +251,10 @@ def flatten(result: PaperResult, checks: Optional[dict] = None) -> dict:
     for f in ("title", "authors", "year", "journal", "publisher"):
         v = (d.get("ref") or {}).get(f, "")
         row[f"input_{f}"] = "|".join(v) if isinstance(v, list) else v
+    if d.get("authors_affiliations"):
+        from .affiliations import summarize
+        row["affiliation_sources"] = ", ".join(d.get("affiliation_sources") or [])
+        row["authors_affiliations"] = summarize(d["authors_affiliations"])
     row["sections_text"] = "\n\n".join(f"[{k}]\n{v}" for k, v in (d.get("sections") or {}).items())[:30000]
     for name, v in (checks or {}).items():
         row[name] = "" if v["hit"] is None else v["hit"]

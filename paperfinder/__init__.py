@@ -7,6 +7,7 @@
 
 See paperfinder_spec.md in the project for the design.
 """
+from .affiliations import AFFILIATION_PRESETS, check_affiliations, get_affiliations, get_affiliations_many
 from .core import Config, find_paper, find_papers
 from .io import read_refs, write_results
 from .keywords import SIMONS_CHECKS, result_text, search_result, search_text
@@ -14,4 +15,5 @@ from .models import Extent, PaperRef, PaperResult, Version, Want
 from .store import Store, better
 
 __all__ = ["Config", "find_paper", "find_papers", "read_refs", "write_results", "search_result", "search_text",
-           "result_text", "SIMONS_CHECKS", "Extent", "PaperRef", "PaperResult", "Version", "Want", "Store", "better"]
+           "result_text", "SIMONS_CHECKS", "Extent", "PaperRef", "PaperResult", "Version", "Want", "Store", "better",
+           "AFFILIATION_PRESETS", "check_affiliations", "get_affiliations", "get_affiliations_many"]
